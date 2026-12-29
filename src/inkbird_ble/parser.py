@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import logging
 import struct
+import time
 from dataclasses import dataclass
 from enum import Enum, StrEnum, auto
 from functools import lru_cache
@@ -201,13 +202,15 @@ INT_11I_B_FULL_READ_LEN = 4
 INT_11I_B_STATION_BATTERY_INDEX = 2
 INT_11I_B_PROBE_BATTERY_INDEX = 3
 
-# IDT-34c-B notify support. This 6-probe BBQ thermometer (a Tuya-based device,
+# IDT-34c-B notify support. This 4-probe BBQ thermometer (a Telink-based device,
 # MAC prefix A4:C1:38) carries no readings in its advertisement — it only
 # advertises its local name and the ff00 service UUID — so it must be matched
 # by name (see ``NO_ADV_NOTIFY_NAMES``) and read over a GATT notify
-# subscription. The ff01 characteristic broadcasts all six probe temperatures
-# at once as signed little-endian int16 Fahrenheit x 10, followed by a single
-# trailing status byte (13 bytes total); 0x7FFE marks an unplugged probe. The
+# subscription. The ff01 characteristic holds all probe temperatures at once as
+# signed little-endian int16 Fahrenheit x 10; 0x7FFE marks an unplugged probe.
+# Frames are 13 bytes (six slots plus a trailing byte), but the hardware has
+# four sockets and only the first four slots are ever used. Some units have
+# been seen sending 11-byte frames that start with the same four slots. The
 # standard 2a19 battery characteristic carries the battery percentage in byte
 # zero.
 #
@@ -222,8 +225,62 @@ IDT_34C_B_SERVICE_UUID = UUID("0000ff00-0000-1000-8000-00805f9b34fb")
 IDT_34C_B_NOTIFY_UUID = UUID("0000ff01-0000-1000-8000-00805f9b34fb")
 IDT_34C_B_BATTERY_UUID = UUID("00002a19-0000-1000-8000-00805f9b34fb")
 IDT_34C_B_NO_PROBE = 0x7FFE
-IDT_34C_B_PROBE_COUNT = 6
-IDT_34C_B_DATA_LENGTH = 13  # 6 probes (12 bytes) + 1 trailing status byte
+IDT_34C_B_PROBE_COUNT = 4
+IDT_34C_B_DATA_LENGTHS = frozenset((11, 13))
+# Probes are rated to 300 C, so anything beyond this is a corrupt field.
+IDT_34C_B_MAX_TEMPERATURE_CELSIUS = 500.0
+# How long ff01 may stay silent before it is read explicitly.
+IDT_34C_B_READ_INTERVAL = 10.0
+
+# The IDT-34c-B drops the link shortly after connecting unless the central logs
+# in on ff02 (issue #266). A frame is a command byte plus payload, and the
+# reply starts with the same command byte:
+#
+#   -> fb 000000000000          request a challenge
+#   <- fb <6 byte challenge>
+#   -> fc <7 byte response>     see _idt_34c_b_login_frame
+#   <- fc 00                    accepted (fc ee: rejected)
+#   -> 19 <epoch> <ms>          clock sync
+#
+# A central can alternatively send ``fd 000000000000``, which makes the device
+# wait up to a minute for its button to be pressed.
+#
+# The response checksum was recovered for the INT-12-BW / INT-14-BW, which use
+# the same handshake with length-prefixed frames
+# (https://github.com/paul43210/inkbird-bw-ble), and reproduces the exchanges
+# captured from an IDT-34c-B in
+# https://www.sciencemadness.org/whisper/viewthread.php?tid=161392
+IDT_34C_B_COMMAND_UUID = UUID("0000ff02-0000-1000-8000-00805f9b34fb")
+IDT_34C_B_CHALLENGE_REQUEST = b"\xfb" + bytes(6)
+IDT_34C_B_CHALLENGE_LENGTH = 7
+IDT_34C_B_BUTTON_REQUEST = b"\xfd" + bytes(6)
+IDT_34C_B_LOGIN_ATTEMPTS = 3
+IDT_34C_B_REPLY_TIMEOUT = 5.0
+IDT_34C_B_BUTTON_TIMEOUT = 60.0
+
+
+def _crc8(data: bytes, poly: int, crc: int) -> int:
+    """Return the non-reflected CRC-8 of data."""
+    for byte in data:
+        crc ^= byte
+        for _ in range(8):
+            crc = (crc << 1 ^ (poly if crc & 0x80 else 0)) & 0xFF
+    return crc
+
+
+def _idt_34c_b_login_frame(challenge: bytes, now_ms: int) -> bytes:
+    """Return the ff02 frame answering a 6-byte login challenge."""
+    seconds, millis = divmod(now_ms, 1000)
+    stamp = struct.pack("<HI", millis, seconds)
+    check = bytes((_crc8(stamp, 0xD5, 0x00), _crc8(challenge, 0x9B, 0xFF)))
+    return b"\xfc" + stamp + bytes((_crc8(stamp + check, 0xD5, 0x00),))
+
+
+def _idt_34c_b_clock_frame(now_ms: int) -> bytes:
+    """Return the ff02 frame that sets the device clock."""
+    seconds, millis = divmod(now_ms, 1000)
+    return b"\x19" + struct.pack("<IH", seconds, millis)
+
 
 MODEL_INFO = {
     Model.IBBQ_1: ModelInfo(
@@ -657,6 +714,8 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
         # Last time we got a full update from ADV data
         self._last_full_update = 0.0
         self._notify_task: asyncio.Task[None] | None = None
+        # Last time a valid IDT-34c-B temperature frame arrived
+        self._idt_34c_b_last_frame = 0.0
         self._running = True
         self._device_data = device_data.copy() if device_data else {}
         self._update_callback = update_callback
@@ -756,7 +815,91 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             # notifying, so a write error must not abort the session.
             with contextlib.suppress(BleakError):
                 await client.write_gatt_char(char_uuid, payload, response=False)
+        if self._device_type is Model.IDT_34C_B:
+            await self._async_idt_34c_b_session(client, disconnect_future)
+            return
         await disconnect_future  # wait for disconnect
+
+    async def _async_idt_34c_b_session(
+        self,
+        client: BleakClientWithServiceCache,
+        disconnect_future: asyncio.Future[None],
+    ) -> None:
+        """Log in to an IDT-34c-B and keep its readings fresh until it drops."""
+        login = asyncio.create_task(self._async_idt_34c_b_login(client))
+        try:
+            await asyncio.wait(
+                (login, disconnect_future), return_when=asyncio.FIRST_COMPLETED
+            )
+        finally:
+            login.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await login
+        if disconnect_future.done():
+            return
+        with contextlib.suppress(BleakError):
+            await client.start_notify(
+                IDT_34C_B_BATTERY_UUID, self._notify_idt_34c_b_battery
+            )
+        # ff01 is not guaranteed to notify while the temperatures are stable,
+        # so fall back to reading it whenever it goes quiet.
+        while not disconnect_future.done():
+            quiet = monotonic_time_coarse() - self._idt_34c_b_last_frame
+            if quiet >= IDT_34C_B_READ_INTERVAL:
+                data = await client.read_gatt_char(IDT_34C_B_NOTIFY_UUID)
+                _LOGGER.debug("Read IDT-34c-B temperatures: %s", data.hex())
+                self._notify_idt_34c_b(None, data)
+            await asyncio.wait((disconnect_future,), timeout=IDT_34C_B_READ_INTERVAL)
+
+    async def _async_idt_34c_b_login(self, client: BleakClientWithServiceCache) -> None:
+        """Log in to an IDT-34c-B so that it keeps the connection open.
+
+        Failures are not fatal: the device still answers reads until it drops
+        the link, after which the notify loop reconnects and tries again.
+        """
+        replies: asyncio.Queue[bytes] = asyncio.Queue()
+
+        def _on_reply(_sender: BleakGATTCharacteristic, data: bytearray) -> None:
+            _LOGGER.debug("IDT-34c-B command reply: %s", data.hex())
+            replies.put_nowait(bytes(data))
+
+        async def _request(frame: bytes, timeout: float) -> bytes:
+            await client.write_gatt_char(IDT_34C_B_COMMAND_UUID, frame, response=False)
+            async with asyncio.timeout(timeout):
+                while (reply := await replies.get())[:1] != frame[:1]:
+                    pass
+            return reply
+
+        try:
+            await client.start_notify(IDT_34C_B_COMMAND_UUID, _on_reply)
+            for _ in range(IDT_34C_B_LOGIN_ATTEMPTS):
+                challenge = await _request(
+                    IDT_34C_B_CHALLENGE_REQUEST, IDT_34C_B_REPLY_TIMEOUT
+                )
+                if len(challenge) != IDT_34C_B_CHALLENGE_LENGTH:
+                    continue
+                result = await _request(
+                    _idt_34c_b_login_frame(challenge[1:], int(time.time() * 1000)),
+                    IDT_34C_B_REPLY_TIMEOUT,
+                )
+                if result[1:2] == b"\x00":
+                    break
+            else:
+                _LOGGER.warning(
+                    "%s rejected the login; press the button on the thermometer "
+                    "while its Bluetooth icon and arrows are flashing",
+                    self.name,
+                )
+                await _request(IDT_34C_B_BUTTON_REQUEST, IDT_34C_B_BUTTON_TIMEOUT)
+            await client.write_gatt_char(
+                IDT_34C_B_COMMAND_UUID,
+                _idt_34c_b_clock_frame(int(time.time() * 1000)),
+                response=False,
+            )
+        except (BleakError, TimeoutError) as err:
+            _LOGGER.debug("IDT-34c-B login failed: %s", str(err) or type(err))
+        else:
+            _LOGGER.debug("Logged in to %s", self.name)
 
     def _notify_callback(
         self, sender: BleakGATTCharacteristic, data: bytearray
@@ -908,40 +1051,50 @@ class INKBIRDBluetoothDeviceData(BluetoothData):
             assert self._update_callback is not None
         self._update_callback(self._finish_update())
 
-    def _notify_idt_34c_b(
+    def _notify_idt_34c_b_battery(
         self, _sender: BleakGATTCharacteristic, data: bytearray
     ) -> None:
-        """Parse an IDT-34c-B notification.
+        """Store an IDT-34c-B battery level for the next temperature update."""
+        if data and self._is_battery_plausible(data[0]):
+            self.update_predefined_sensor(SensorLibrary.BATTERY__PERCENTAGE, data[0])
 
-        The ff01 characteristic broadcasts all six probe temperatures at once
-        as signed little-endian int16 Fahrenheit x 10, followed by a single
-        trailing status byte (13 bytes total). 0x7FFE marks an unplugged probe,
+    def _notify_idt_34c_b(
+        self, _sender: BleakGATTCharacteristic | None, data: bytearray
+    ) -> None:
+        """Parse an IDT-34c-B temperature frame.
+
+        The ff01 characteristic holds the probe temperatures as signed
+        little-endian int16 Fahrenheit x 10. 0x7FFE marks an unplugged probe,
         which is reported as ``None`` so a removed probe clears its sensor
-        rather than reporting a bogus 3276 C. A notification of any other length
-        is corrupt and dropped whole (the #141 corrupt-byte guard family).
+        rather than reporting a bogus 1802 C. A frame with an unknown length or
+        an impossible temperature is corrupt and dropped whole (the #141
+        corrupt-byte guard family).
         """
-        if len(data) != IDT_34C_B_DATA_LENGTH:
+        if len(data) not in IDT_34C_B_DATA_LENGTHS:
             _LOGGER.debug(
-                "IDT-34c-B: unexpected notification length %d (expected %d)",
-                len(data),
-                IDT_34C_B_DATA_LENGTH,
+                "IDT-34c-B: unexpected frame length %d: %s", len(data), data.hex()
             )
             return
+        temperatures: list[float | None] = []
         for idx in range(IDT_34C_B_PROBE_COUNT):
             # A single signed read suffices: 0x7FFE (32766) is positive as
             # both signed and unsigned int16, so the sentinel check is identical.
             raw = struct.unpack_from("<h", data, idx * 2)[0]
-            num = idx + 1
-            key = f"temperature_probe_{num}"
-            name = f"Temperature Probe {num}"
             if raw == IDT_34C_B_NO_PROBE:
-                self.update_predefined_sensor(
-                    SensorLibrary.TEMPERATURE__CELSIUS, None, key=key, name=name
-                )
+                temperatures.append(None)
                 continue
             temp_c = round((raw / 10.0 - 32) * 5 / 9, 1)
+            if abs(temp_c) > IDT_34C_B_MAX_TEMPERATURE_CELSIUS:
+                _LOGGER.debug("IDT-34c-B: dropping corrupt frame %s", data.hex())
+                return
+            temperatures.append(temp_c)
+        self._idt_34c_b_last_frame = monotonic_time_coarse()
+        for num, temperature in enumerate(temperatures, start=1):
             self.update_predefined_sensor(
-                SensorLibrary.TEMPERATURE__CELSIUS, temp_c, key=key, name=name
+                SensorLibrary.TEMPERATURE__CELSIUS,
+                temperature,
+                key=f"temperature_probe_{num}",
+                name=f"Temperature Probe {num}",
             )
         if self._update_callback is None:
             _LOGGER.debug("IDT-34c-B: update_callback not set, dropping update")

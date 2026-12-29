@@ -4759,11 +4759,11 @@ def test_adv_battery_boundary_covers_every_battery_reporting_model() -> None:
 async def test_notify_idt_34c_b_short_packet_dropped() -> None:
     """A short / wrong-length IDT-34c-B notification is dropped whole.
 
-    The ff01 frame is a fixed 13 bytes (six int16 probes + a status byte). A
+    The ff01 frame is 13 (or on some units 11) bytes long. A
     truncated read would otherwise slice past the buffer in ``struct`` or, if
     it happened to be long enough, decode probe temperatures from misaligned
-    bytes. The handler drops any notification whose length is not exactly
-    ``IDT_34C_B_DATA_LENGTH`` rather than emitting a partial / bogus update.
+    bytes. The handler drops any notification whose length is not in
+    ``IDT_34C_B_DATA_LENGTHS`` rather than emitting a partial / bogus update.
     """
     updates: list[SensorUpdate] = []
 
@@ -4790,6 +4790,7 @@ async def test_notify_idt_34c_b_short_packet_dropped() -> None:
     mock_client = MagicMock(
         start_notify=start_notify_mock,
         read_gatt_char=AsyncMock(return_value=b"\x55"),
+        write_gatt_char=AsyncMock(),
         disconnect=AsyncMock(),
     )
     with patch("inkbird_ble.parser.establish_connection", return_value=mock_client):
